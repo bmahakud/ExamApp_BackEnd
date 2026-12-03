@@ -2,6 +2,7 @@
 
 import math
 import re
+from typing import Optional
 
 
 _NUMERIC_WITH_UNIT_RE = re.compile(
@@ -9,7 +10,7 @@ _NUMERIC_WITH_UNIT_RE = re.compile(
 )
 
 
-def parse_numeric_value(raw) -> float | None:
+def parse_numeric_value(raw) -> Optional[float]:
     """Parse a numeric value, stripping an optional trailing unit (e.g. '4 m')."""
     if raw is None:
         return None
