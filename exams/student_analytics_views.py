@@ -22,8 +22,15 @@ def student_analytics_overview(request):
     
     user = request.user
     
-    # Get all attempts for this student
-    attempts = ExamAttempt.objects.filter(student=user, status__in=['submitted', 'auto_submitted'])
+    # Get all attempts for this student (exclude results hidden until exam end)
+    now = timezone.now()
+    attempts = ExamAttempt.objects.filter(
+        student=user,
+        status__in=['submitted', 'auto_submitted']
+    ).exclude(
+        exam__show_result_after_exam_end=True,
+        exam__end_date__gt=now
+    )
     
     # Basic statistics
     total_exams_attempted = attempts.count()
@@ -37,6 +44,7 @@ def student_analytics_overview(request):
     performance_trend = []
     for attempt in recent_attempts:
         performance_trend.append({
+            'attempt_id': attempt.id,
             'exam_title': attempt.exam.title,
             'score': float(attempt.percentage or 0),
             'date': attempt.submitted_at.isoformat(),
@@ -54,18 +62,19 @@ def student_analytics_overview(request):
                 'total_exams': 0,
                 'total_score': 0,
                 'highest_score': 0,
-                'lowest_score': 100
+                'lowest_score': None
             }
         
+        pct = float(attempt.percentage or 0)
         subject_performance[subject]['total_exams'] += 1
-        subject_performance[subject]['total_score'] += float(attempt.percentage or 0)
+        subject_performance[subject]['total_score'] += pct
         subject_performance[subject]['highest_score'] = max(
             subject_performance[subject]['highest_score'], 
-            float(attempt.percentage or 0)
+            pct
         )
-        subject_performance[subject]['lowest_score'] = min(
-            subject_performance[subject]['lowest_score'], 
-            float(attempt.percentage or 0)
+        subject_performance[subject]['lowest_score'] = (
+            pct if subject_performance[subject]['lowest_score'] is None
+            else min(subject_performance[subject]['lowest_score'], pct)
         )
     
     # Calculate averages for subjects

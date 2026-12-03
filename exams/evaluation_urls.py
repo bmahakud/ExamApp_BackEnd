@@ -1,7 +1,14 @@
 from django.urls import path
 from . import evaluation_views
+from .completed_activity import completed_activity
 
 urlpatterns = [
+    path('exams/<int:exam_id>/completed-activity/', completed_activity, name='completed-activity'),
+    path('review-attempts/', evaluation_views.recent_review_attempts, name='recent-review-attempts'),
+    path('attempts/<int:attempt_id>/questions/<int:question_id>/review-request/',
+         evaluation_views.request_question_review, name='request-question-review'),
+    path('questions/<int:evaluation_id>/feedback/', evaluation_views.save_teacher_feedback,
+         name='save-teacher-feedback'),
     # Evaluation System URLs
     path('exams/<int:exam_id>/progress/', evaluation_views.get_evaluation_progress, name='get-evaluation-progress'),
     path('exams/<int:exam_id>/pending/', evaluation_views.get_pending_evaluations, name='get-pending-evaluations'),

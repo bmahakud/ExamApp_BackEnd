@@ -841,6 +841,14 @@ class QuestionEvaluation(models.Model):
     # Manual evaluation specific
     manual_feedback = models.TextField(blank=True)
     requires_review = models.BooleanField(default=False)
+    teacher_feedback = models.TextField(blank=True, default='')
+    review_request = models.TextField(blank=True, default='')
+    review_requested_at = models.DateTimeField(null=True, blank=True)
+    review_replied_at = models.DateTimeField(null=True, blank=True)
+    review_status = models.CharField(
+        max_length=12, blank=True, default='',
+        choices=[('requested', 'Requested'), ('answered', 'Answered')],
+    )
     
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -882,6 +890,8 @@ class EvaluationBatch(models.Model):
     started_at = models.DateTimeField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
     processed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    # Snapshot IDs so deleting an attempt cannot make an old batch appear center-scoped.
+    affected_attempt_ids = models.JSONField(null=True, blank=True)
     
     # AI specific
     ai_model_used = models.CharField(max_length=100, blank=True)

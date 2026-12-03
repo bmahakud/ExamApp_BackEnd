@@ -17,6 +17,7 @@ from rest_framework.response import Response
 from accounts.utils import get_current_db
 from exams.models import Exam
 from questions.models import AnswerExtractionJob, ExtractedAnswer, ExtractedQuestion, Question
+from questions.services.numeric_answers import parse_numeric_value
 from questions.tasks import extract_answers_task
 
 logger = logging.getLogger('extraction')
@@ -28,13 +29,38 @@ def _user_owns_exam(user, exam: Exam) -> bool:
     return user_institute is not None and exam.institute_id == user_institute.id
 
 
+def _resolve_option_text(question, answer_value: str) -> str:
+    """Resolve option letter(s) like 'A' or 'A, C' to option text from question.options."""
+    if not question or not answer_value:
+        return ''
+    options = getattr(question, 'options', None)
+    if not isinstance(options, list) or not options:
+        return ''
+    labels = [part.strip().upper() for part in str(answer_value).split(',') if part.strip()]
+    if not labels:
+        return ''
+    resolved = []
+    for label in labels:
+        if len(label) == 1 and 'A' <= label <= 'H':
+            idx = ord(label) - ord('A')
+            if 0 <= idx < len(options):
+                opt = options[idx]
+                text = opt.get('text', opt.get('label', '')) if isinstance(opt, dict) else str(opt)
+                if text:
+                    resolved.append(str(text))
+    return ', '.join(resolved)
+
+
 def _serialize_row(row: ExtractedAnswer) -> dict:
+    matched_q = getattr(row, 'matched_question', None)
     return {
         'id': row.id,
         'question_number': row.question_number,
         'subject': row.subject,
         'extracted_answer': row.extracted_answer,
+        'extracted_answer_text': _resolve_option_text(matched_q, row.extracted_answer),
         'current_answer': row.current_answer,
+        'current_answer_text': _resolve_option_text(matched_q, row.current_answer),
         'match_status': row.match_status,
         'matched_question_id': row.matched_question_id,
         'review_flags': row.review_flags or [],
@@ -211,14 +237,17 @@ def apply_answer_key(request, job_id):
         return Response({'error': f'Job is not ready to apply (status: {job.status})'},
                         status=status.HTTP_400_BAD_REQUEST)
 
-    rows = list(job.extracted_answers.select_related('matched_question').filter(is_applied=False))
-
     updated = 0
     skipped = 0
     unmatched = 0
     errors = []
 
-    with transaction.atomic():
+    db_alias = job._state.db
+    with transaction.atomic(using=db_alias):
+        rows = list(
+            job.extracted_answers.using(db_alias).select_related('matched_question')
+            .select_for_update(of=('self',)).filter(is_applied=False).order_by('pk')
+        )
         for row in rows:
             if row.match_status != 'matched' or row.matched_question_id is None:
                 unmatched += 1
@@ -228,17 +257,25 @@ def apply_answer_key(request, job_id):
                 continue
 
             question = row.matched_question
+            if question.question_type == 'numerical' and parse_numeric_value(row.extracted_answer) is None:
+                error = 'Invalid numerical answer key. Enter a number such as 80.'
+                row.apply_error = error
+                row.save(using=db_alias, update_fields=['apply_error', 'updated_at'])
+                errors.append({'row_id': row.id, 'error': error})
+                continue
+
             try:
-                question.correct_answer = row.extracted_answer
-                question.save(update_fields=['correct_answer', 'updated_at'])
-                row.is_applied = True
-                row.apply_error = ''
-                row.save(update_fields=['is_applied', 'apply_error', 'updated_at'])
+                with transaction.atomic(using=db_alias):
+                    question.correct_answer = row.extracted_answer
+                    question.save(using=db_alias, update_fields=['correct_answer', 'updated_at'])
+                    row.is_applied = True
+                    row.apply_error = ''
+                    row.save(using=db_alias, update_fields=['is_applied', 'apply_error', 'updated_at'])
                 updated += 1
             except Exception as e:
                 logger.error(f"Apply failed for ExtractedAnswer {row.id}: {e}", exc_info=True)
                 row.apply_error = str(e)
-                row.save(update_fields=['apply_error', 'updated_at'])
+                row.save(using=db_alias, update_fields=['apply_error', 'updated_at'])
                 errors.append({'row_id': row.id, 'error': str(e)})
 
     return Response({

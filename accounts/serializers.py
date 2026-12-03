@@ -230,65 +230,117 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
 class UserCreationSerializer(serializers.ModelSerializer):
     """
     Serializer for Admins creating users.
-    Password is optional (auto-generated if missing).
+    Password is optional (auto-generated only when both password fields are empty/omitted).
     """
-    password = serializers.CharField(write_only=True, required=False)
-    password_confirm = serializers.CharField(write_only=True, required=False)
+    username = serializers.CharField(
+        required=False, allow_blank=True, max_length=150,
+        validators=[UniqueValidator(queryset=User.objects.all(), message='A user with that username already exists.')],
+    )
+    password = serializers.CharField(write_only=True, required=False, allow_blank=True, trim_whitespace=False)
+    password_confirm = serializers.CharField(write_only=True, required=False, allow_blank=True, trim_whitespace=False)
     institute_id = serializers.IntegerField(required=False, allow_null=True)
-    center_id = serializers.CharField(required=False, allow_null=True)
-    role = serializers.CharField(required=False, allow_null=True)
+    center_id = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    role = serializers.CharField(required=False, allow_null=True, allow_blank=True)
+    phone_number = serializers.CharField(write_only=True, required=False, allow_blank=True, allow_null=True)
 
     class Meta:
         model = User
         fields = [
-            'email', 'username', 'first_name', 'last_name', 'password', 
-            'password_confirm', 'phone', 'institute_id', 'center_id', 'role'
+            'id', 'email', 'username', 'first_name', 'last_name', 'password',
+            'password_confirm', 'phone', 'phone_number', 'institute_id', 'center_id', 'role'
         ]
+        read_only_fields = ['id']
+
+    def validate_role(self, value):
+        role = (value or 'student').lower()
+        if role not in dict(User.ROLE_CHOICES):
+            raise serializers.ValidationError(f"Unknown role '{value}'.")
+        return role
 
     def validate(self, attrs):
-        if attrs.get('password') and attrs.get('password_confirm') and attrs.get('password') != attrs.get('password_confirm'):
-            raise serializers.ValidationError("Passwords don't match")
+        from .utils import generate_secure_password, resolve_user_creation_password
+
+        role = (attrs.get('role') or 'student').lower()
+        password, password_generated = resolve_user_creation_password(
+            self.initial_data,
+            lambda: generate_secure_password(role),
+        )
+        attrs['_resolved_password'] = password
+        attrs['_password_generated'] = password_generated
+
+        # Auto-generate username from email if omitted/blank
+        if not attrs.get('username'):
+            email = attrs.get('email', '')
+            base_username = email.split('@')[0] if email else 'user'
+            username = base_username
+            counter = 1
+            while User.objects.filter(username=username).exists():
+                username = f"{base_username}_{counter}"
+                counter += 1
+            attrs['username'] = username
+
+        # Validate center_id if provided
+        center_id = attrs.get('center_id') or None
+        if center_id:
+            from accounts.models import Center
+            center = Center.objects.filter(id=center_id).first()
+            if center is None:
+                raise serializers.ValidationError({'center_id': f'Center with ID {center_id} does not exist.'})
+            req = self.context.get('request')
+            eff_inst = attrs.get('institute_id') or (getattr(req.user, 'institute_id', None) if req else None)
+            if eff_inst and center.institute_id != int(eff_inst):
+                raise serializers.ValidationError({'center_id': 'Center does not belong to this institute.'})
+            attrs['center_id'] = str(center.id)
+        else:
+            attrs['center_id'] = None
+
         return attrs
 
     def create(self, validated_data):
-        if 'password_confirm' in validated_data:
-            validated_data.pop('password_confirm')
-        
-        # Extract institute_id, center_id and role if provided
+        validated_data.pop('password_confirm', None)
+        validated_data.pop('password', None)
+        password = validated_data.pop('_resolved_password')
+        password_generated = validated_data.pop('_password_generated')
+
         institute_id = validated_data.pop('institute_id', None)
         center_id = validated_data.pop('center_id', None)
-        role = validated_data.pop('role', 'student')
-        
-        # Always use lowercase role
-        role = role.lower() if role else 'student'
-        
-        # Handle password - generate unique password for each user
-        password = validated_data.pop('password', None)
-        if not password:
-            # Generate unique password using utility function
-            password = generate_password(role, center_code=None, batch_code=None)
-        
-        # Create user with institute, center and role
+        role = (validated_data.pop('role', None) or 'student').lower()
+        phone = validated_data.get('phone') or validated_data.pop('phone_number', None) or ''
+
         user = User.objects.create_user(
             username=validated_data.get('username'),
             email=validated_data.get('email'),
             password=password,
-            first_name=validated_data.get('first_name'),
-            last_name=validated_data.get('last_name'),
-            phone=validated_data.get('phone'),
+            first_name=validated_data.get('first_name') or '',
+            last_name=validated_data.get('last_name') or '',
+            phone=phone,
+            phone_number=phone,
             institute_id=institute_id,
             center_id=center_id,
-            role=role
+            role=role,
         )
-        
-        # Send credential email only to the created user
-        if user.email:
+
+        if institute_id:
+            from accounts.models import UserInstituteMembership
+            UserInstituteMembership.objects.using('default').get_or_create(
+                user=user,
+                institute_id=institute_id,
+                defaults={'role': role, 'center_id': center_id, 'is_active': True},
+            )
+
+        if role == 'admin' and center_id:
+            from accounts.models import Center
+            center_obj = Center.objects.filter(id=center_id).first()
+            if center_obj is not None:
+                center_obj.admins.add(user)
+
+        if password_generated and user.email:
             send_credentials_email(user, password)
-        
-        # Store raw password on instance for the response
-        user._raw_password = password
-        
-        # Record usage if it's a student
+
+        user._password_generated = password_generated
+        if password_generated:
+            user._raw_password = password
+
         if user.role == 'student' and user.institute:
             from billing.utils import record_usage
             record_usage(user.institute, 'student_onboarding', reference_id=user.id)
@@ -297,8 +349,10 @@ class UserCreationSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
-        # If we have a raw password (just created), return it
-        if hasattr(instance, '_raw_password'):
+        ret['user_id'] = instance.id
+        pw_gen = getattr(instance, '_password_generated', False)
+        ret['password_generated'] = pw_gen
+        if pw_gen and hasattr(instance, '_raw_password'):
             ret['password'] = instance._raw_password
         return ret
 
