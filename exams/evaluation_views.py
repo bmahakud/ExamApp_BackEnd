@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from .models import Exam, ExamAttempt, QuestionEvaluation, EvaluationBatch, EvaluationSettings, EvaluationProgress
 from .evaluation_service import EvaluationService, ScoringIntegrityError
+from .result_helpers import can_access_attempt_result, is_result_hidden_for_user, is_student_user
 from .evaluation_progress import evaluation_counts, refresh_evaluation_progress
 from .review_scope import SUBMITTED_STATUSES, is_teacher, scope_teacher_attempts, teacher_can_review
 from .serializers import (
@@ -169,26 +170,19 @@ def evaluate_exam_attempt(request, attempt_id):
     try:
         attempt = get_object_or_404(ExamAttempt, id=attempt_id)
         
-        # Check permissions
         user = request.user
-        if not teacher_can_review(user, attempt):
+        if is_student_user(user) or not can_access_attempt_result(user, attempt) or not teacher_can_review(user, attempt):
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-        if user.role in ['student', 'STUDENT'] and attempt.student != user:
-            return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-        
-        if not user.can_manage_exams() and attempt.student != user:
-            return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-        
+
         # Get answers from request
         answers = request.data.get('answers', {})
         if not answers:
             return Response({'error': 'No answers provided'}, status=status.HTTP_400_BAD_REQUEST)
         
-        # Initialize evaluation service
-        evaluation_service = EvaluationService(attempt)
-        
         # Perform evaluation atomically so scoring integrity errors roll back cleanly
         with transaction.atomic(using=attempt._state.db):
+            attempt = ExamAttempt.objects.using(attempt._state.db).select_for_update().get(pk=attempt.pk)
+            evaluation_service = EvaluationService(attempt)
             evaluation_result = evaluation_service.evaluate_attempt(answers)
             
             # Update attempt with final score
@@ -256,17 +250,19 @@ def get_question_evaluations(request, attempt_id):
     try:
         attempt = get_object_or_404(ExamAttempt, id=attempt_id)
         
-        # Check permissions
         user = request.user
-        if not teacher_can_review(user, attempt):
+        if not can_access_attempt_result(user, attempt) or not teacher_can_review(user, attempt):
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-        if user.role in ['student', 'STUDENT'] and attempt.student != user:
-            return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-        
-        if not user.can_manage_exams() and attempt.student != user:
-            return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-        
-        question_evaluations = QuestionEvaluation.objects.filter(attempt=attempt).order_by('question_number')
+
+        if is_result_hidden_for_user(request.user, attempt.exam):
+            return Response({'status': 'hidden', 'available_at': attempt.exam.end_date})
+
+        if is_student_user(user) and attempt.status not in (*SUBMITTED_STATUSES, 'disqualified'):
+            return Response({'error': 'Exam not completed yet'}, status=status.HTTP_400_BAD_REQUEST)
+
+        from .evaluation_service import get_eligible_evaluations_for_attempt
+
+        _, question_evaluations = get_eligible_evaluations_for_attempt(attempt)
         serializer = QuestionEvaluationSerializer(question_evaluations, many=True)
         
         return Response(serializer.data)
@@ -289,7 +285,7 @@ def manual_evaluate_question(request, evaluation_id):
         # Check permissions (institute + center scope for center_admin)
         user = request.user
         user_role = (getattr(user, 'role', '') or '').lower()
-        if not teacher_can_review(user, question_eval.attempt):
+        if not can_access_attempt_result(user, question_eval.attempt) or not teacher_can_review(user, question_eval.attempt):
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
         if not user.can_manage_exams():
             return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
