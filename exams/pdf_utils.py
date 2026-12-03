@@ -271,47 +271,92 @@ def render_text_with_latex(text, sanitize_func):
 
 
 
+def _context_grade_digest(context: Dict[str, Any]) -> str:
+    import hashlib
+    import json
+
+    payload = {
+        "grading": context.get("grading"),
+        "breakdown": [
+            (
+                q.get("question_id"),
+                q.get("question_number"),
+                q.get("student_answer"),
+                q.get("marks_obtained"),
+                q.get("max_marks"),
+                q.get("is_correct"),
+            )
+            for q in context.get("question_breakdown", [])
+        ],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
 def ensure_answer_sheet_pdf(attempt, force_regenerate: bool = False) -> Optional[Dict[str, Any]]:
     """
-    Ensure the answer sheet PDF for an attempt exists and return the rendering context.
+    Ensure the answer sheet PDF for an attempt exists and matches current grades.
     """
     context = build_answer_sheet_context(attempt)
     if not context:
         return None
 
+    digest = _context_grade_digest(context)
     pdf_missing = (
         not attempt.answer_sheet_pdf
         or not attempt.answer_sheet_pdf.storage.exists(attempt.answer_sheet_pdf.name)
     )
+    pdf_stale = (
+        not pdf_missing
+        and f"_{digest}_" not in os.path.basename(attempt.answer_sheet_pdf.name)
+    )
 
-    if force_regenerate or pdf_missing:
-        render_answer_sheet_pdf(attempt, context)
+    if force_regenerate or pdf_missing or pdf_stale:
+        render_answer_sheet_pdf(attempt, context, content_digest=digest)
 
     return context
 
 
 def build_answer_sheet_context(attempt) -> Optional[Dict[str, Any]]:
-    evaluations = (
-        QuestionEvaluation.objects.filter(attempt=attempt)
-        .select_related("question")
-        .order_by("question_number")
+    from .evaluation_service import (
+        get_display_question_number,
+        get_eligible_evaluations_for_attempt,
+        summarize_eligible_evaluations,
     )
-    if not evaluations.exists():
+
+    _, eligible_qs = get_eligible_evaluations_for_attempt(attempt)
+    evaluations = list(eligible_qs)
+    if not evaluations:
         return None
 
     exam = attempt.exam
     institute = exam.institute
 
-    marks_obtained = sum(float(e.marks_obtained or 0) for e in evaluations)
-    total_marks_available = sum(float(e.max_marks or 0) for e in evaluations)
-    if not total_marks_available:
-        total_marks_available = float(exam.total_marks or 0)
+    section_results = {}
+    pattern = getattr(exam, "pattern", None)
+    if pattern and hasattr(pattern, "sections"):
+        for section in pattern.sections.all():
+            section_evals = [
+                ev for ev in evaluations
+                if getattr(ev.question, "pattern_section_id", None) == section.id
+            ]
+            if not section_evals:
+                section_evals = [
+                    ev for ev in evaluations
+                    if getattr(ev.question, "pattern_section_id", None) is None
+                    and (getattr(ev.question, "subject", "") or "").lower() == (section.subject or "").lower()
+                    and section.start_question <= get_display_question_number(ev) <= section.end_question
+                ]
+            section_score = sum(float(ev.marks_obtained or 0) for ev in section_evals)
+            max_marks = section.marks_per_question * (section.end_question - section.start_question + 1)
+            section_results[str(section.id)] = {
+                "score": float(section_score),
+                "max_marks": max_marks,
+            }
 
-    percentage = (
-        float(attempt.percentage)
-        if attempt.percentage is not None
-        else (_safe_divide(marks_obtained, total_marks_available) * 100 if total_marks_available else 0)
-    )
+    summary = summarize_eligible_evaluations(attempt, evaluations, section_results or None)
+    marks_obtained = summary["marks_obtained"]
+    total_marks_available = summary["configured_max_marks"]
+    percentage = summary["percentage"]
     grade, grade_text = _grade_for_percentage(percentage)
 
     question_breakdown: List[Dict[str, Any]] = []
@@ -319,7 +364,8 @@ def build_answer_sheet_context(attempt) -> Optional[Dict[str, Any]]:
         question = evaluation.question
         question_breakdown.append(
             {
-                "question_number": evaluation.question_number,
+                "evaluation_id": evaluation.id,
+                "question_number": get_display_question_number(evaluation),
                 "question_id": question.id if question else None,
                 "question_type": getattr(question, "question_type", None),
                 "question_text": getattr(question, "question_text", "Question unavailable"),
@@ -328,6 +374,7 @@ def build_answer_sheet_context(attempt) -> Optional[Dict[str, Any]]:
                 "marks_obtained": float(evaluation.marks_obtained or 0),
                 "max_marks": float(evaluation.max_marks or 0),
                 "is_correct": evaluation.is_correct,
+                "evaluation_status": evaluation.evaluation_status,
                 "evaluation_notes": evaluation.evaluation_notes
                 or evaluation.manual_feedback
                 or evaluation.ai_feedback
@@ -365,6 +412,8 @@ def build_answer_sheet_context(attempt) -> Optional[Dict[str, Any]]:
             "total_marks": total_marks_available,
             "grade": grade,
             "remarks": grade_text,
+            "grading_status": summary["grading_status"],
+            "needs_review": summary["needs_review"],
         },
         "invigilator_placeholders": [
             {"label": "Invigilator Name", "value": ""},
@@ -375,7 +424,7 @@ def build_answer_sheet_context(attempt) -> Optional[Dict[str, Any]]:
     }
 
 
-def render_answer_sheet_pdf(attempt, context: Dict[str, Any]) -> None:
+def render_answer_sheet_pdf(attempt, context: Dict[str, Any], content_digest: Optional[str] = None) -> None:
     buffer = BytesIO()
     # Widen the page, but still good for A4
     doc = SimpleDocTemplate(
@@ -583,7 +632,8 @@ def render_answer_sheet_pdf(attempt, context: Dict[str, Any]) -> None:
     doc.build(story)
     exam = context["exam"]
     attempt_dict = context["attempt"]
-    filename = f"answer_sheet_exam_{exam['id']}_attempt_{attempt_dict['id']}_{timezone.now().strftime('%Y%m%d%H%M%S')}.pdf"
+    digest_part = f"_{content_digest}" if content_digest else ""
+    filename = f"answer_sheet_exam_{exam['id']}_attempt_{attempt_dict['id']}{digest_part}_{timezone.now().strftime('%Y%m%d%H%M%S')}.pdf"
     attempt.answer_sheet_pdf.save(filename, ContentFile(buffer.getvalue()), save=False)
     attempt.answer_sheet_generated_at = timezone.now()
     attempt.save(update_fields=["answer_sheet_pdf", "answer_sheet_generated_at"])
@@ -695,8 +745,11 @@ def _build_grading_table(context: Dict[str, Any], styles) -> Table:
         ["Score", f"{grading['marks_obtained']} / {grading['total_marks']}"],
         ["Percentage", f"{grading['percentage']:.2f}%"],
         ["Grade", grading["grade"]],
+        ["Grading Status", grading.get("grading_status", "graded")],
         ["Remarks", grading["remarks"]],
     ]
+    if grading.get("needs_review"):
+        data.append(["Review Flag", "Needs Review"])
     table = Table(data, colWidths=[1.6 * inch, 4.8 * inch])
     table.setStyle(
         TableStyle(

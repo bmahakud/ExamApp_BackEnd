@@ -20,6 +20,9 @@ from .ai_evaluation_service import (
 )
 
 
+from .review_scope import scope_teacher_attempts, teacher_can_review_student
+
+
 @api_view(['POST'])
 @permission_classes([permissions.IsAuthenticated])
 @parser_classes([MultiPartParser, FormParser])
@@ -109,6 +112,9 @@ def upload_answer_sheet(request, exam_id):
     else:
         student = request.user
     
+    if not teacher_can_review_student(request.user, exam, student):
+        return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+
     # Save uploaded file permanently
     file_path = f"ai_eval_uploads/{exam.id}/{uploaded_file.name}"
     saved_path = default_storage.save(file_path, uploaded_file)
@@ -228,7 +234,9 @@ def evaluate_answer_sheet(request, exam_id):
     
     from accounts.models import User
     student = get_object_or_404(User, id=student_id)
-    
+    if not teacher_can_review_student(request.user, exam, student):
+        return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+
     try:
         # Download file to local temp path
         with tempfile.NamedTemporaryFile(suffix=f".{file_path.split('.')[-1]}", delete=False) as tmp:
@@ -303,11 +311,9 @@ def ai_evaluation_status(request, exam_id):
     exam = get_object_or_404(Exam, id=exam_id)
     
     # Count evaluations
-    total_attempts = ExamAttempt.objects.filter(exam=exam).count()
-    ai_evaluated = ExamAttempt.objects.filter(
-        exam=exam,
-        answers__has_key='ai_evaluation'
-    ).count()
+    attempts = scope_teacher_attempts(ExamAttempt.objects.filter(exam=exam), request.user)
+    total_attempts = attempts.count()
+    ai_evaluated = attempts.filter(answers__has_key='ai_evaluation').count()
     
     return Response({
         'exam_id': exam.id,
@@ -411,6 +417,7 @@ def list_submissions(request, exam_id):
             answers__has_key='ai_evaluation'
         ).select_related('student').order_by('-submitted_at')
     
+    attempts = scope_teacher_attempts(attempts, request.user)
     submissions = []
     for attempt in attempts:
         ai_data = attempt.answers.get('ai_evaluation', {})
@@ -460,6 +467,9 @@ def update_submission_mark(request, exam_id, attempt_id):
             status=status.HTTP_403_FORBIDDEN
         )
     
+    if not teacher_can_review_student(request.user, exam, attempt.student):
+        return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
+
     if 'ai_evaluation' not in attempt.answers:
         return Response(
             {'error': 'No AI evaluation data found for this attempt'},

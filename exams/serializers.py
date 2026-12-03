@@ -489,14 +489,10 @@ class ExamSubmitSerializer(serializers.Serializer):
     answers = serializers.JSONField()
     is_disqualified = serializers.BooleanField(default=False, required=False)
 
-    def validate_attempt_id(self, value):
-        try:
-            attempt = ExamAttempt.objects.get(id=value)
-            if attempt.status != 'in_progress':
-                raise serializers.ValidationError("Exam attempt is not in progress")
-            return value
-        except ExamAttempt.DoesNotExist:
-            raise serializers.ValidationError("Exam attempt not found")
+    def validate_answers(self, value):
+        if not isinstance(value, dict):
+            raise serializers.ValidationError('Answers must be an object.')
+        return value
 
 
 class ViolationLogSerializer(serializers.Serializer):
@@ -584,7 +580,8 @@ class QuestionEvaluationSerializer(serializers.ModelSerializer):
             'student_answer', 'is_answered', 'evaluation_type', 'evaluation_status',
             'marks_obtained', 'max_marks', 'is_correct', 'evaluated_by', 'evaluated_by_name',
             'evaluated_at', 'evaluation_notes', 'ai_confidence_score', 'ai_feedback',
-            'manual_feedback', 'requires_review', 'created_at', 'updated_at'
+            'manual_feedback', 'requires_review', 'teacher_feedback', 'review_request', 'review_status',
+            'created_at', 'updated_at'
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']
     

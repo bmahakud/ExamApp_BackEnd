@@ -41,6 +41,7 @@ local_settings.py
 # Misc
 *.backup
 test_*.py
+!exams/test_teacher_dashboard_errors.py
 
 # Database dumps
 *.sql

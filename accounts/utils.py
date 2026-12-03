@@ -3,11 +3,15 @@ Utility functions for user code and password generation.
 """
 
 import random
+import secrets
 import string
 import threading
 from datetime import datetime
 from django.conf import settings
+from django.contrib.auth.password_validation import validate_password as django_validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.template.loader import render_to_string
+from rest_framework import serializers as drf_serializers
 from .models import User
 
 # Thread-local storage for the current tenant database
@@ -118,6 +122,55 @@ def generate_user_code(role: str, center_code: str = None, batch_code: str = Non
         counter += 1
     
     return code
+
+
+def generate_secure_password(role: str, center_code: str = None) -> str:
+    """Generate a cryptographically secure, per-user password with role prefix."""
+    role_prefix_map = {
+        'super_admin': 'Admin', 'institute_admin': 'Admin', 'exam_admin': 'Admin', 'admin': 'Admin',
+        'teacher': 'Teacher', 'staff': 'Staff', 'student': 'Student',
+    }
+    prefix = role_prefix_map.get((role or '').lower(), 'User')
+    alphabet = string.ascii_letters + string.digits
+    token = ''.join(secrets.choice(alphabet) for _ in range(8))
+    return f"{prefix}@{token}!"
+
+
+def resolve_user_creation_password(data, generator_fn):
+    """
+    Validate optional manual password or generate one when both password fields are empty/omitted.
+
+    Returns (password: str, password_generated: bool).
+    Raises rest_framework.serializers.ValidationError on invalid/mismatched/whitespace inputs.
+    """
+    has_pw = 'password' in data and data.get('password') is not None
+    has_confirm = 'password_confirm' in data and data.get('password_confirm') is not None
+    raw_pw = data.get('password')
+    raw_confirm = data.get('password_confirm')
+
+    if has_pw and not isinstance(raw_pw, str):
+        raise drf_serializers.ValidationError({'password': ['Password must be a string.']})
+    if has_confirm and not isinstance(raw_confirm, str):
+        raise drf_serializers.ValidationError({'password_confirm': ['Password confirmation must be a string.']})
+
+    if (not has_pw or raw_pw == '') and (not has_confirm or raw_confirm == ''):
+        return generator_fn(), True
+
+    if (not has_pw or raw_pw == '') and has_confirm and raw_confirm != '':
+        raise drf_serializers.ValidationError({'password': ['Password is required when password_confirm is provided.']})
+
+    if raw_pw.strip() == '':
+        raise drf_serializers.ValidationError({'password': ['Password cannot be blank or whitespace-only.']})
+
+    if has_confirm and raw_pw != raw_confirm:
+        raise drf_serializers.ValidationError({'password_confirm': ["Passwords don't match."]})
+
+    try:
+        django_validate_password(raw_pw)
+    except DjangoValidationError as exc:
+        raise drf_serializers.ValidationError({'password': list(exc.messages)})
+
+    return raw_pw, False
 
 
 def generate_password(role: str, center_code: str = None, batch_code: str = None,

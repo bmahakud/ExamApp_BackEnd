@@ -5,6 +5,7 @@ from typing import Dict, List, Tuple, Optional
 from django.utils import timezone
 from django.db import transaction
 from django.conf import settings
+from django.utils.functional import cached_property
 import google.generativeai as genai
 import logging
 
@@ -14,8 +15,96 @@ logger = logging.getLogger(__name__)
 if hasattr(settings, 'GEMINI_API_KEY') and settings.GEMINI_API_KEY:
     genai.configure(api_key=settings.GEMINI_API_KEY)
 
+from .evaluation_progress import refresh_evaluation_progress
 from .models import ExamAttempt, QuestionEvaluation, EvaluationBatch, EvaluationSettings, EvaluationProgress
 from questions.models import Question
+from questions.services.numeric_answers import parse_numeric_value
+
+
+class ScoringIntegrityError(ValueError):
+    """Raised when evaluation records violate scoring or section limits."""
+
+
+def get_eligible_evaluations_for_attempt(attempt: ExamAttempt):
+    """Return (eligible_questions, eligible_evaluations_queryset) for an attempt."""
+    service = EvaluationService(attempt)
+    eligible_questions = service._get_exam_questions()
+    eligible_ids = [q.id for q in eligible_questions]
+    eligible_qs = (
+        QuestionEvaluation.objects.using(attempt._state.db)
+        .filter(attempt_id=attempt.pk, question_id__in=eligible_ids)
+        .select_related('question')
+        .order_by('question_number', 'id')
+    )
+    return eligible_questions, eligible_qs
+
+
+def get_display_question_number(evaluation: QuestionEvaluation) -> int:
+    """Resolve exam-facing question_number from the attempt's exam question first."""
+    question = getattr(evaluation, 'question', None)
+    if question is not None:
+        num = getattr(question, 'question_number_in_pattern', None) or getattr(question, 'question_number', None)
+        if num:
+            return int(num)
+    return int(evaluation.question_number)
+
+
+def summarize_eligible_evaluations(attempt: ExamAttempt, evaluations_list: List[QuestionEvaluation], section_results: Optional[Dict] = None) -> Dict:
+    """Compute validated totals, grading_status, and needs_review flag without clamping marks."""
+    marks_obtained = sum(float(e.marks_obtained or 0) for e in evaluations_list)
+    eval_max_marks = sum(float(e.max_marks or 0) for e in evaluations_list)
+    configured_max_marks = float(attempt.exam.total_marks or 0) or eval_max_marks
+    validated_percentage = (
+        round((marks_obtained / configured_max_marks) * 100, 2)
+        if configured_max_marks > 0 else 0.0
+    )
+
+    if not evaluations_list or all(e.evaluation_status == 'pending' for e in evaluations_list):
+        grading_status = 'pending'
+    elif any(e.evaluation_status == 'pending' for e in evaluations_list):
+        grading_status = 'partially_graded'
+    else:
+        grading_status = 'graded'
+
+    stored_score = float(attempt.score) if attempt.score is not None else None
+    stored_pct = float(attempt.percentage) if attempt.percentage is not None else None
+    needs_review = (
+        (stored_score is not None and abs(stored_score - marks_obtained) > 0.01)
+        or (stored_pct is not None and abs(stored_pct - validated_percentage) > 0.01)
+        or (configured_max_marks > 0 and marks_obtained > configured_max_marks + 0.01)
+    )
+
+    seen_q_ids = set()
+    seen_slots = set()
+    for e in evaluations_list:
+        if e.question_id in seen_q_ids:
+            needs_review = True
+        seen_q_ids.add(e.question_id)
+        slot = (getattr(e.question, 'pattern_section_id', None), get_display_question_number(e))
+        if slot in seen_slots:
+            needs_review = True
+        seen_slots.add(slot)
+        if float(e.marks_obtained or 0) > float(e.max_marks or 0) + 0.01:
+            needs_review = True
+
+    if section_results:
+        section_total = 0.0
+        for sec in section_results.values():
+            sec_score = float(sec.get('score') or 0)
+            sec_max = float(sec.get('max_marks') or 0)
+            section_total += sec_score
+            if sec_max > 0 and sec_score > sec_max + 0.01:
+                needs_review = True
+        if abs(section_total - marks_obtained) > 0.01:
+            needs_review = True
+
+    return {
+        'marks_obtained': float(marks_obtained),
+        'configured_max_marks': float(configured_max_marks),
+        'percentage': validated_percentage,
+        'grading_status': grading_status,
+        'needs_review': needs_review,
+    }
 
 
 class EvaluationService:
@@ -24,9 +113,11 @@ class EvaluationService:
     def __init__(self, exam_attempt: ExamAttempt):
         self.attempt = exam_attempt
         self.exam = exam_attempt.exam
-        self.student = exam_attempt.student
-        self.settings = self._get_evaluation_settings()
         self.question_configs = {} # Cache for dynamic marks/negative marks {question_id: {'marks': X, 'negative': Y}}
+
+    @cached_property
+    def settings(self) -> EvaluationSettings:
+        return self._get_evaluation_settings()
     
     def _get_evaluation_settings(self) -> EvaluationSettings:
         """Get or create evaluation settings for the exam"""
@@ -42,14 +133,9 @@ class EvaluationService:
     
     def evaluate_attempt(self, answers: Dict[str, str]) -> Dict:
         """Main method to evaluate an exam attempt"""
-        with transaction.atomic():
-            # Create evaluation progress if it doesn't exist
-            progress, _ = EvaluationProgress.objects.get_or_create(exam=self.exam)
-            
+        with transaction.atomic(using=self.attempt._state.db):
             # Get all questions for this exam
             questions = self._get_exam_questions()
-            progress.total_questions = len(questions)
-            progress.save()
             
             # If answers is empty, try to get from ExamResult
             if not answers:
@@ -94,13 +180,21 @@ class EvaluationService:
                     'negative': float(question.negative_marks) if getattr(question, 'negative_marking', None) is None else float(question.negative_marking)
                 })
 
-                # Try to get answer by question ID first (most reliable), then by question number
-                answer_data = answers.get(str(question.id)) or answers.get(str(question_number))
-                
+                # Lookup by question ID first; fall back to legacy number-keyed submissions without dropping 0
+                q_id_key = str(question.id)
+                q_num_key = str(question_number)
+                if q_id_key in answers and answers[q_id_key] is not None:
+                    answer_data = answers[q_id_key]
+                elif q_num_key in answers and answers[q_num_key] is not None:
+                    answer_data = answers[q_num_key]
+                else:
+                    answer_data = None
+
                 # Extract actual answer from the data
                 if isinstance(answer_data, dict) and 'answer' in answer_data:
-                    student_answer = str(answer_data['answer'])
-                elif answer_data:
+                    raw_val = answer_data['answer']
+                    student_answer = '' if raw_val is None else str(raw_val)
+                elif answer_data is not None:
                     student_answer = str(answer_data)
                 else:
                     student_answer = ''
@@ -147,12 +241,8 @@ class EvaluationService:
                 q_eval.save()
                 evaluation_results.append(result if eval_type == 'auto' else None)
             
-            # Update progress
-            progress.auto_evaluated = auto_evaluated_count
-            progress.ai_evaluated = ai_evaluated_count
-            progress.pending_evaluation = len(manual_evaluation_required) + len(ai_evaluation_required)
-            progress.save()
-            
+            progress = refresh_evaluation_progress(self.exam)
+
             # Create evaluation batches if needed
             if manual_evaluation_required and self.settings.enable_manual_evaluation:
                 self._create_evaluation_batch('manual', manual_evaluation_required)
@@ -219,6 +309,7 @@ class EvaluationService:
 
                 add_questions(
                     Question.objects.filter(
+                        exam=self.exam,
                         pattern_section_id=section.id
                     ).order_by('question_number_in_pattern', 'question_number', 'id'),
                     marks=marks, negative=negative
@@ -455,32 +546,38 @@ class EvaluationService:
                 'marks_obtained': 0,
                 'feedback': 'Not attempted.'
             }
-        try:
-            correct_value = float(question.correct_answer)
-            student_value = float(student_answer_stripped)
-            
-            # Default tolerance of 1% or 0.01, whichever is larger
-            tolerance = max(abs(correct_value) * 0.01, 0.01)
-            
-            is_correct = abs(correct_value - student_value) <= tolerance
-            
-            if is_correct:
-                marks_obtained = float(marks)
-            else:  # Wrong numerical answer — apply negative marks
-                marks_obtained = -float(negative)
-
-            
+        correct_value = parse_numeric_value(question.correct_answer)
+        if correct_value is None:
+            logger.warning('Invalid numerical answer key for question %s', question.pk)
             return {
-                'is_correct': is_correct,
-                'marks_obtained': marks_obtained,
-                'feedback': 'Correct!' if is_correct else f'Wrong answer. Correct answer: {correct_value} (±{tolerance})'
+                'is_correct': False,
+                'marks_obtained': 0,
+                'feedback': 'Invalid numerical answer key'
             }
-        except (ValueError, TypeError):
+
+        student_value = parse_numeric_value(student_answer_stripped)
+        if student_value is None:
             return {
                 'is_correct': False,
                 'marks_obtained': 0,
                 'feedback': 'Invalid numerical answer'
             }
+
+        # Default tolerance of 1% or 0.01, whichever is larger
+        tolerance = max(abs(correct_value) * 0.01, 0.01)
+
+        is_correct = abs(correct_value - student_value) <= tolerance
+
+        if is_correct:
+            marks_obtained = float(marks)
+        else:  # Wrong numerical answer — apply negative marks
+            marks_obtained = -float(negative)
+
+        return {
+            'is_correct': is_correct,
+            'marks_obtained': marks_obtained,
+            'feedback': 'Correct!' if is_correct else f'Wrong answer. Correct answer: {correct_value} (±{tolerance})'
+        }
     
     def _evaluate_fill_blank(self, question: Question, student_answer: str, marks: float = None, negative: float = None) -> Dict:
         """Evaluate fill-in-the-blank questions with negative marking support"""
@@ -521,14 +618,66 @@ class EvaluationService:
         return batch
     
     def _calculate_final_score(self) -> float:
-        """Calculate final score for the attempt"""
-        total_marks = 0
-        obtained_marks = 0
-        
-        for q_eval in QuestionEvaluation.objects.filter(attempt=self.attempt):
-            total_marks += float(q_eval.max_marks)
-            obtained_marks += float(q_eval.marks_obtained)
-        
+        """Validate eligible evaluation records and calculate final score for the attempt."""
+        questions = self._get_exam_questions()
+        eligible_ids = [question.id for question in questions]
+        if not eligible_ids:
+            return 0
+
+        eligible_evals = list(
+            QuestionEvaluation.objects.using(self.attempt._state.db)
+            .filter(attempt_id=self.attempt.pk, question_id__in=eligible_ids)
+            .select_related('question')
+        )
+
+        seen_question_ids = set()
+        seen_slots = set()
+        total_marks = 0.0
+        obtained_marks = 0.0
+
+        for q_eval in eligible_evals:
+            if q_eval.question_id in seen_question_ids:
+                raise ScoringIntegrityError(
+                    f"Duplicate evaluation for question {q_eval.question_id} in attempt {self.attempt.pk}"
+                )
+            seen_question_ids.add(q_eval.question_id)
+
+            slot_key = (getattr(q_eval.question, 'pattern_section_id', None), get_display_question_number(q_eval))
+            if slot_key in seen_slots:
+                raise ScoringIntegrityError(
+                    f"Duplicate scoring slot {slot_key} in attempt {self.attempt.pk}"
+                )
+            seen_slots.add(slot_key)
+
+            q_max = float(q_eval.max_marks or 0)
+            q_obt = float(q_eval.marks_obtained or 0)
+            if q_obt > q_max + 1e-6:
+                raise ScoringIntegrityError(
+                    f"Marks {q_obt} exceed question allocation {q_max} for question {q_eval.question_id}"
+                )
+            total_marks += q_max
+            obtained_marks += q_obt
+
+        pattern = getattr(self.exam, 'pattern', None)
+        if pattern and hasattr(pattern, 'sections'):
+            for section in pattern.sections.all():
+                section_max = float(section.marks_per_question) * (section.end_question - section.start_question + 1)
+                section_evals = [
+                    e for e in eligible_evals
+                    if getattr(e.question, 'pattern_section_id', None) == section.id
+                ]
+                section_score = sum(float(e.marks_obtained or 0) for e in section_evals)
+                if section_score > section_max + 1e-6:
+                    raise ScoringIntegrityError(
+                        f"Section '{section.name}' score {section_score} exceeds configured max {section_max}"
+                    )
+
+        exam_max = float(self.exam.total_marks or 0)
+        if exam_max > 0 and obtained_marks > exam_max + 1e-6:
+            raise ScoringIntegrityError(
+                f"Total score {obtained_marks} exceeds exam total_marks {exam_max}"
+            )
+
         return obtained_marks if total_marks > 0 else 0
     
     def evaluate_with_ai(self, question_evaluation: QuestionEvaluation) -> Dict:
@@ -545,6 +694,14 @@ class EvaluationService:
         student_raw_answer = question_evaluation.student_answer
         
         if not student_raw_answer or not student_raw_answer.strip():
+            question_evaluation.marks_obtained = 0
+            question_evaluation.is_correct = False
+            question_evaluation.evaluation_status = 'ai_evaluated'
+            question_evaluation.evaluated_at = timezone.now()
+            question_evaluation.ai_feedback = 'Question not attempted.'
+            question_evaluation.save(update_fields=[
+                'marks_obtained', 'is_correct', 'evaluation_status', 'evaluated_at', 'ai_feedback', 'updated_at',
+            ])
             return {
                 'success': True,
                 'marks_obtained': 0,
@@ -648,7 +805,10 @@ class EvaluationService:
             question_evaluation.evaluated_at = timezone.now()
             question_evaluation.ai_confidence_score = Decimal(str(confidence))
             question_evaluation.ai_feedback = feedback
-            question_evaluation.save()
+            question_evaluation.save(update_fields=[
+                'marks_obtained', 'is_correct', 'evaluation_status', 'evaluated_at',
+                'ai_confidence_score', 'ai_feedback', 'updated_at',
+            ])
             
             logger.info(f"AI Evaluation successful for attempt {self.attempt.id}, question {question.id}. Score: {marks}")
             
@@ -664,8 +824,8 @@ class EvaluationService:
             logger.error(f"AI evaluation failed for question {question.id}: {str(e)}")
             # Fallback to manual evaluation if AI fails
             question_evaluation.evaluation_status = 'pending'
-            question_evaluation.evaluation_notes = f"AI Evaluation failed: {str(e)}"
-            question_evaluation.save()
+            question_evaluation.evaluation_notes = 'AI evaluation failed. Manual review is pending.'
+            question_evaluation.save(update_fields=['evaluation_status', 'evaluation_notes', 'updated_at'])
             
             return {
                 'success': False,

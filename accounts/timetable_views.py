@@ -226,6 +226,10 @@ def create_admin(request):
     center, error_response = _get_center_by_name_or_id(center_name=center_name, center_id=center_id)
     if error_response:
         return error_response
+
+    from accounts.access import can_access_institute
+    if not can_access_institute(request.user, center.institute_id, write=True):
+        return Response({"detail": "You do not have access to this institute."}, status=status.HTTP_403_FORBIDDEN)
     
     # Generate code and password - use 'ADMIN' role for timetable system
     center_code = center.name[:4].replace(" ", "").replace("-", "")
@@ -240,10 +244,14 @@ def create_admin(request):
     else:
         username = generate_user_code('ADMIN', center_code)
 
-    provided_password = request.data.get("password")
-    if provided_password and isinstance(provided_password, str):
-        provided_password = provided_password.strip()
-    password = provided_password if provided_password else generate_password('ADMIN', center_code, phone_number=phone_number)
+    from accounts.utils import generate_secure_password, resolve_user_creation_password
+    from rest_framework.exceptions import ValidationError as DRFValidationError
+    try:
+        password, password_generated = resolve_user_creation_password(
+            request.data, lambda: generate_secure_password('ADMIN', center_code)
+        )
+    except DRFValidationError as ve:
+        return Response(ve.detail, status=status.HTTP_400_BAD_REQUEST)
     
     # Split name
     name_parts = name.strip().split()
@@ -265,22 +273,28 @@ def create_admin(request):
                 institute=center.institute,
             )
             
-            # Add admin to center's admins
-            center.admins.add(user)
-            
-            # Send credential email
-            send_credentials_email(user, password)
-            
-            return Response(
-                {
-                    "message": "Admin created successfully.",
-                    "username": username,
-                    "password": password,
-                    "user_id": str(user.id),
-                    "center": center.name,
-                },
-                status=status.HTTP_201_CREATED,
+            # Ensure institute membership (shared DB) before tenant center.admins M2M
+            from accounts.models import UserInstituteMembership
+            UserInstituteMembership.objects.using('default').get_or_create(
+                user=user,
+                institute_id=center.institute_id,
+                defaults={'role': 'admin', 'center_id': center.id, 'is_active': True},
             )
+            center.admins.add(user)
+
+        if password_generated:
+            send_credentials_email(user, password)
+
+        payload = {
+            "message": "Admin created successfully.",
+            "username": username,
+            "user_id": str(user.id),
+            "center": center.name,
+            "password_generated": password_generated,
+        }
+        if password_generated:
+            payload["password"] = password
+        return Response(payload, status=status.HTTP_201_CREATED)
     except Exception as e:
         return Response(
             {"detail": f"Error creating admin: {str(e)}"},
@@ -443,10 +457,14 @@ def create_teacher(request):
     else:
         username = generate_user_code('TEACHER', center_code)
 
-    provided_password = request.data.get("password")
-    if provided_password and isinstance(provided_password, str):
-        provided_password = provided_password.strip()
-    password = provided_password if provided_password else generate_password('TEACHER', center_code, phone_number=phone_number)
+    from accounts.utils import generate_secure_password, resolve_user_creation_password
+    from rest_framework.exceptions import ValidationError as DRFValidationError
+    try:
+        password, password_generated = resolve_user_creation_password(
+            request.data, lambda: generate_secure_password('TEACHER', center_code)
+        )
+    except DRFValidationError as ve:
+        return Response(ve.detail, status=status.HTTP_400_BAD_REQUEST)
     teacher_code = username  # Use same code
     
     # Split name
@@ -472,20 +490,20 @@ def create_teacher(request):
                 teacher_subjects=subjects,
             )
             
-            # Send credential email
-            send_credentials_email(user, password)
-            
-            return Response(
-                {
-                    "message": "Teacher created successfully.",
-                    "username": username,
-                    "password": password,
-                    "teacher_code": teacher_code,
-                    "user_id": str(user.id),
-                    "center": center.name,
-                },
-                status=status.HTTP_201_CREATED,
-            )
+            if password_generated:
+                send_credentials_email(user, password)
+
+            payload = {
+                "message": "Teacher created successfully.",
+                "username": username,
+                "teacher_code": teacher_code,
+                "user_id": str(user.id),
+                "center": center.name,
+                "password_generated": password_generated,
+            }
+            if password_generated:
+                payload["password"] = password
+            return Response(payload, status=status.HTTP_201_CREATED)
     except Exception as e:
         return Response(
             {"detail": f"Error creating teacher: {str(e)}"},
@@ -721,10 +739,14 @@ def create_staff(request):
     else:
         username = generate_user_code('STAFF', center_code)
 
-    provided_password = request.data.get("password")
-    if provided_password and isinstance(provided_password, str):
-        provided_password = provided_password.strip()
-    password = provided_password if provided_password else generate_password('STAFF', center_code, phone_number=phone_number)
+    from accounts.utils import generate_secure_password, resolve_user_creation_password
+    from rest_framework.exceptions import ValidationError as DRFValidationError
+    try:
+        password, password_generated = resolve_user_creation_password(
+            request.data, lambda: generate_secure_password('STAFF', center_code)
+        )
+    except DRFValidationError as ve:
+        return Response(ve.detail, status=status.HTTP_400_BAD_REQUEST)
     
     # Split name
     name_parts = name.strip().split()
@@ -746,19 +768,19 @@ def create_staff(request):
                 institute=center.institute,
             )
             
-            # Send credential email
-            send_credentials_email(user_obj, password)
-            
-            return Response(
-                {
-                    "message": "Staff created successfully.",
-                    "username": username,
-                    "password": password,
-                    "user_id": str(user_obj.id),
-                    "center": center.name,
-                },
-                status=status.HTTP_201_CREATED,
-            )
+            if password_generated:
+                send_credentials_email(user_obj, password)
+
+            payload = {
+                "message": "Staff created successfully.",
+                "username": username,
+                "user_id": str(user_obj.id),
+                "center": center.name,
+                "password_generated": password_generated,
+            }
+            if password_generated:
+                payload["password"] = password
+            return Response(payload, status=status.HTTP_201_CREATED)
     except Exception as e:
         return Response(
             {"detail": f"Error creating staff: {str(e)}"},
