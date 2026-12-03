@@ -337,7 +337,7 @@ class ExamCreateSerializer(serializers.ModelSerializer):
 
 
 class ExamAttemptSerializer(serializers.ModelSerializer):
-    student_name = serializers.CharField(source='student.get_full_name', read_only=True)
+    student_name = serializers.SerializerMethodField()
     exam_title = serializers.CharField(source='exam.title', read_only=True)
     exam = ExamSerializer(read_only=True)  # Include full exam object
     is_completed = serializers.ReadOnlyField()
@@ -358,7 +358,21 @@ class ExamAttemptSerializer(serializers.ModelSerializer):
             'has_audio_activity', 'has_face_violation', 'has_multiple_faces', 'has_looking_away', 'has_tab_switch',
             'created_at', 'updated_at'
         ]
-        read_only_fields = ['id', 'student', 'created_at', 'updated_at']
+        read_only_fields = [
+            'id', 'student', 'attempt_number', 'status', 'started_at', 'submitted_at',
+            'time_spent', 'score', 'percentage', 'rank', 'ip_address', 'violations_count',
+            'proctoring_enabled', 'max_violations_allowed', 'fullscreen_required',
+            'created_at', 'updated_at'
+        ]
+
+    def get_student_name(self, obj):
+        users_by_id = self.context.get('users_by_id')
+        if users_by_id is not None:
+            user = users_by_id.get(obj.student_id)
+            return user.get_full_name() if user else ''
+        from accounts.models import User
+        user = User.objects.using('default').filter(id=obj.student_id).first()
+        return user.get_full_name() if user else ''
 
     def get_has_audio_activity(self, obj):
         return obj.violations.filter(violation_type__in=['audio_noise', 'audio_voice_detected']).exists()

@@ -4,7 +4,7 @@ from rest_framework.response import Response
 from exam_flow_backend.throttling import PublicAccessAnonRateThrottle
 from django.db import transaction, IntegrityError
 from django.utils import timezone
-from django.db.models import Q, Count, Avg, Sum, Value
+from django.db.models import Q, Count, Avg, Sum, Value, Exists, OuterRef
 from django.db.models.functions import Concat
 from django.contrib.auth import get_user_model
 from accounts.models import User as AccountsUser
@@ -387,30 +387,27 @@ class ExamAttemptListView(generics.ListCreateAPIView):
     pagination_class = None  # Disable pagination for this view
 
     def get_queryset(self):
-        user = self.request.user
-        exam_id = self.kwargs.get('exam_id')
-        
-        if user.role in ['student', 'STUDENT']:
-            return ExamAttempt.objects.filter(exam_id=exam_id, student=user)
-        else:
-            return scope_teacher_attempts(ExamAttempt.objects.filter(exam_id=exam_id), user)
+        from .result_helpers import scope_result_attempts
+
+        return scope_result_attempts(
+            ExamAttempt.objects.filter(exam_id=self.kwargs['exam_id']).select_related('exam'),
+            self.request.user,
+        )
+
+    def list(self, request, *args, **kwargs):
+        from .result_helpers import fetch_users_by_ids
+
+        attempts = list(self.filter_queryset(self.get_queryset()))
+        context = self.get_serializer_context()
+        context['users_by_id'] = fetch_users_by_ids(attempt.student_id for attempt in attempts)
+        return Response(self.get_serializer(attempts, many=True, context=context).data)
 
 
 def filter_all_exam_attempts(request):
     """Shared filtering logic for listing/exporting exam attempts across exams."""
-    user = request.user
+    from .result_helpers import resolve_matching_student_ids, scope_result_attempts
 
-    # Students can only view their own attempts
-    if getattr(user, 'role', None) == 'student':
-        return ExamAttempt.objects.select_related('exam', 'student', 'result').filter(
-            student=user
-        ).order_by('-created_at')
-
-    queryset = ExamAttempt.objects.select_related('exam', 'student', 'result').filter(
-        exam__institute=user.institute
-    )
-
-    queryset = scope_teacher_attempts(queryset, user)
+    queryset = scope_result_attempts(ExamAttempt.objects.select_related('exam', 'result'), request.user)
 
     exam_id = request.query_params.get('exam_id')
     if exam_id:
@@ -419,33 +416,14 @@ def filter_all_exam_attempts(request):
         except (TypeError, ValueError):
             queryset = queryset.none()
 
-    status = request.query_params.get('status')
-    if status:
-        queryset = queryset.filter(status=status)
+    status_param = request.query_params.get('status')
+    if status_param:
+        queryset = queryset.filter(status=status_param)
 
     student_name = request.query_params.get('student_name')
     if student_name:
-        student_name = student_name.strip()
-        tokens = [token.strip() for token in student_name.split() if token.strip()]
-        queryset = queryset.annotate(
-            student_full_name=Concat('student__first_name', Value(' '), 'student__last_name')
-        )
-
-        if tokens:
-            for token in tokens:
-                queryset = queryset.filter(
-                    Q(student__first_name__icontains=token) |
-                    Q(student__last_name__icontains=token) |
-                    Q(student__email__icontains=token) |
-                    Q(student_full_name__icontains=token)
-                )
-        else:
-            queryset = queryset.filter(
-                Q(student__first_name__icontains=student_name) |
-                Q(student__last_name__icontains=student_name) |
-                Q(student__email__icontains=student_name) |
-                Q(student_full_name__icontains=student_name)
-            )
+        matching_ids = resolve_matching_student_ids(student_name)
+        queryset = queryset.filter(student_id__in=matching_ids)
 
     start_date = request.query_params.get('start_date')
     if start_date:
@@ -509,10 +487,22 @@ class AllExamAttemptsListView(generics.ListAPIView):
     """List all exam attempts across all exams (for admins) with filtering support"""
     serializer_class = ExamAttemptSerializer
     permission_classes = [permissions.IsAuthenticated]
-    # pagination_class = None  # Disable pagination for this view
 
     def get_queryset(self):
         return filter_all_exam_attempts(self.request)
+
+    def list(self, request, *args, **kwargs):
+        from .result_helpers import fetch_users_by_ids
+        queryset = self.filter_queryset(self.get_queryset())
+        page = self.paginate_queryset(queryset)
+        items = list(page) if page is not None else list(queryset)
+        users_by_id = fetch_users_by_ids([a.student_id for a in items])
+        context = self.get_serializer_context()
+        context['users_by_id'] = users_by_id
+        serializer = self.get_serializer(items, many=True, context=context)
+        if page is not None:
+            return self.get_paginated_response(serializer.data)
+        return Response(serializer.data)
 
 
 EXAM_TIME_EXPIRED_MESSAGE = 'The allotted time for this test has ended. Please contact the administrator.'
@@ -567,14 +557,17 @@ def auto_submit_attempt_if_expired(attempt):
             
             evaluation_service = EvaluationService(attempt)
             evaluation_result = evaluation_service.evaluate_attempt(final_answers)
-            
-            result.total_correct_answers = evaluation_result['auto_evaluated']
-            result.total_wrong_answers = result.total_questions_attempted - evaluation_result['auto_evaluated']
-            result.total_unattempted = exam.total_questions - result.total_questions_attempted
+
+            from .result_helpers import compute_attempt_evaluation_stats
+            eval_stats = compute_attempt_evaluation_stats(attempt, total_questions=exam.total_questions)
+            result.total_questions_attempted = eval_stats['attempted_questions']
+            result.total_correct_answers = eval_stats['correct_answers']
+            result.total_wrong_answers = eval_stats['wrong_answers']
+            result.total_unattempted = eval_stats['unattempted_questions']
             result.save()
             
             attempt.score = evaluation_result['final_score']
-            attempt.percentage = (evaluation_result['final_score'] / exam.total_marks) * 100 if exam.total_marks > 0 else 0
+            attempt.percentage = evaluation_service.percentage_for_score(evaluation_result['final_score'])
             attempt.save()
             return True
     return False
@@ -586,15 +579,9 @@ class ExamAttemptDetailView(generics.RetrieveUpdateAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        user = self.request.user
-        if user.role in ['student', 'STUDENT']:
-            return ExamAttempt.objects.filter(student=user)
-        return scope_teacher_attempts(ExamAttempt.objects.filter(exam__institute=user.institute), user)
+        from .result_helpers import scope_result_attempts
 
-    def update(self, request, *args, **kwargs):
-        if is_teacher(request.user):
-            return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-        return super().update(request, *args, **kwargs)
+        return scope_result_attempts(ExamAttempt.objects.all(), self.request.user)
 
     def retrieve(self, request, *args, **kwargs):
         instance = self.get_object()
@@ -811,19 +798,22 @@ def submit_exam(request):
         evaluation_result = evaluation_service.evaluate_attempt(final_answers)
         
         # Update result with evaluation data
-        result.total_correct_answers = evaluation_result['auto_evaluated']  # This will be updated as evaluations complete
-        result.total_wrong_answers = result.total_questions_attempted - evaluation_result['auto_evaluated']
-        result.total_unattempted = attempt.exam.total_questions - result.total_questions_attempted
+        from .result_helpers import compute_attempt_evaluation_stats
+        eval_stats = compute_attempt_evaluation_stats(attempt, total_questions=attempt.exam.total_questions)
+        result.total_questions_attempted = eval_stats['attempted_questions']
+        result.total_correct_answers = eval_stats['correct_answers']
+        result.total_wrong_answers = eval_stats['wrong_answers']
+        result.total_unattempted = eval_stats['unattempted_questions']
         result.save()
         
         # Update attempt with initial score (auto-evaluated questions only)
         attempt.score = evaluation_result['final_score']
-        attempt.percentage = (evaluation_result['final_score'] / attempt.exam.total_marks) * 100 if attempt.exam.total_marks > 0 else 0
+        attempt.percentage = evaluation_service.percentage_for_score(evaluation_result['final_score'])
         attempt.save()
     
     # Prepare response data
     response_data = {
-        'attempt': ExamAttemptSerializer(attempt).data,
+        'attempt': ExamAttemptSerializer(attempt, context={'request': request}).data,
         'message': 'Exam submitted successfully.' if attempt.status != 'disqualified' else 'Exam auto-submitted due to proctoring disqualification.'
     }
     
@@ -1476,42 +1466,16 @@ def validate_exam_access(request):
 
 def _get_authorized_attempt_for_results(request, attempt_id):
     """Shared authorization check for Results API and Answer Sheet PDF."""
-    user_role = (getattr(request.user, 'role', '') or '').lower()
-    try:
-        if user_role == 'student':
-            attempt = ExamAttempt.objects.select_related('exam').get(
-                id=attempt_id, student=request.user
-            )
-            return attempt, None
-        attempt = ExamAttempt.objects.select_related('exam').get(id=attempt_id)
-    except ExamAttempt.DoesNotExist:
+    from .result_helpers import can_access_attempt_result, is_student_user
+
+    attempts = ExamAttempt.objects.select_related('exam__pattern')
+    if is_student_user(request.user):
+        attempts = attempts.filter(student_id=request.user.pk)
+    attempt = attempts.filter(pk=attempt_id).first()
+    if attempt is None:
         return None, Response({'error': 'Exam attempt not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    if not teacher_can_review(request.user, attempt):
+    if not can_access_attempt_result(request.user, attempt) or not teacher_can_review(request.user, attempt):
         return None, Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-
-    if user_role == 'super_admin':
-        return attempt, None
-
-    user_inst_id = getattr(request.user, 'institute_id', None)
-    if user_inst_id and attempt.exam.institute_id != user_inst_id:
-        return None, Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-
-    if user_role == 'center_admin':
-        user_center_id = getattr(request.user, 'center_id', None)
-        exam_center_id = getattr(attempt.exam, 'center_id', None)
-        student_center_id = getattr(attempt.student, 'center_id', None)
-        if user_center_id:
-            if exam_center_id and exam_center_id != user_center_id:
-                return None, Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-            if student_center_id and student_center_id != user_center_id:
-                return None, Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-            if (
-                attempt.exam.visibility_scope == 'centers'
-                and not attempt.exam.allowed_centers.filter(id=user_center_id).exists()
-            ):
-                return None, Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-
     return attempt, None
 
 
@@ -1519,6 +1483,8 @@ def _get_authorized_attempt_for_results(request, attempt_id):
 @permission_classes([permissions.IsAuthenticated])
 def get_exam_result(request, attempt_id):
     """Get exam results with progressive display"""
+    from .result_helpers import is_result_hidden_for_user
+
     attempt, error_response = _get_authorized_attempt_for_results(request, attempt_id)
     if error_response is not None:
         return error_response
@@ -1527,28 +1493,24 @@ def get_exam_result(request, attempt_id):
     is_admin = (getattr(request.user, 'role', '') or '').lower() != 'student'
     if not is_admin and attempt.status not in ['submitted', 'auto_submitted', 'disqualified']:
         return Response({'error': 'Exam not completed yet'}, status=status.HTTP_400_BAD_REQUEST)
-    
+
     # Determine what results to show based on question types
     exam = attempt.exam
-    
-    # NEW: Check if results should be hidden until exam ends
-    if request.user.role in ['student', 'STUDENT']:
-        # If the exam has a specific setting to hide results until the end
-        if exam.show_result_after_exam_end:
-            now = timezone.now()
-            # Add grace period to end_date check if needed, but end_date is the standard
-            if now < exam.end_date:
-                remaining_time = exam.end_date - now
-                hours, remainder = divmod(remaining_time.total_seconds(), 3600)
-                minutes, _ = divmod(remainder, 60)
-                
-                time_str = f"{int(hours)}h {int(minutes)}m" if hours > 0 else f"{int(minutes)}m"
-                
-                return Response({
-                    'status': 'hidden',
-                    'message': f"Results will be available after the exam period ends (in approximately {time_str}).",
-                    'available_at': exam.end_date
-                }, status=status.HTTP_200_OK)
+
+    # Check if results should be hidden until exam ends
+    if is_result_hidden_for_user(request.user, exam):
+        now = timezone.now()
+        remaining_time = exam.end_date - now
+        hours, remainder = divmod(remaining_time.total_seconds(), 3600)
+        minutes, _ = divmod(remainder, 60)
+
+        time_str = f"{int(hours)}h {int(minutes)}m" if hours > 0 else f"{int(minutes)}m"
+
+        return Response({
+            'status': 'hidden',
+            'message': f"Results will be available after the exam period ends (in approximately {time_str}).",
+            'available_at': exam.end_date
+        }, status=status.HTTP_200_OK)
 
     try:
         pattern = exam.pattern
@@ -1697,21 +1659,21 @@ def get_answer_sheet_pdf(request, attempt_id):
     if error_response is not None:
         return error_response
 
-    user_role = (getattr(request.user, 'role', '') or '').lower()
-    if user_role == 'student':
-        if attempt.status not in ['submitted', 'auto_submitted', 'disqualified']:
-            return Response({'error': 'Exam not completed yet'}, status=status.HTTP_400_BAD_REQUEST)
-        if attempt.exam.show_result_after_exam_end and timezone.now() < attempt.exam.end_date:
-            return Response({
-                'error': 'Results are not yet available for this exam.',
-                'status': 'hidden',
-                'available_at': attempt.exam.end_date
-            }, status=status.HTTP_403_FORBIDDEN)
+    from .result_helpers import is_result_hidden_for_user, is_student_user
+
+    if is_student_user(request.user) and attempt.status not in ('submitted', 'auto_submitted', 'disqualified'):
+        return Response({'error': 'Exam not completed yet'}, status=status.HTTP_400_BAD_REQUEST)
+    if is_result_hidden_for_user(request.user, attempt.exam):
+        return Response({
+            'error': 'Results are not yet available for this exam.',
+            'status': 'hidden',
+            'available_at': attempt.exam.end_date,
+        }, status=status.HTTP_403_FORBIDDEN)
 
     regenerate_flag = str(request.query_params.get('regenerate', '')).lower() in ['1', 'true', 'yes']
     context = ensure_answer_sheet_pdf(
         attempt,
-        force_regenerate=regenerate_flag and request.user.role not in ['student', 'STUDENT']
+        force_regenerate=regenerate_flag and not is_student_user(request.user)
     )
     if not context or not attempt.answer_sheet_pdf:
         return Response(
@@ -1783,6 +1745,8 @@ def student_dashboard_data(request):
     if request.user.role.lower() != 'student':
         return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
     
+    from .result_helpers import is_result_hidden_for_user, published_graded_attempts
+
     user = request.user
     now = timezone.now()
     
@@ -1792,9 +1756,9 @@ def student_dashboard_data(request):
             'error': 'No institute assigned',
             'stats': {
                 'total_exams_attempted': 0,
-                'average_score': 0,
+                'average_score': None,
                 'total_violations': 0,
-                'current_rank': 1
+                'current_rank': None
             },
             'student_info': {
                 'name': user.get_full_name(),
@@ -1878,16 +1842,11 @@ def student_dashboard_data(request):
     # Calculate stats
     total_attempts = ExamAttempt.objects.filter(student=user).count()
     
-    # Average score from completed attempts
-    average_score = 0
-    if completed_attempts.exists():
-        # Get all completed attempts for better average
-        all_completed = ExamAttempt.objects.filter(
-            student=user, 
-            status__in=['submitted', 'auto_submitted']
-        ).aggregate(avg=Avg('percentage'))['avg'] or 0
-        average_score = all_completed
-    
+    graded_attempts = published_graded_attempts(ExamAttempt.objects.filter(
+        student_id=user.id, status__in=('submitted', 'auto_submitted'),
+    ))
+    average_score = graded_attempts.aggregate(avg=Avg('percentage'))['avg']
+
     total_violations = ExamAttempt.objects.filter(student=user).aggregate(
         total=Sum('violations_count')
     )['total'] or 0
@@ -1945,7 +1904,7 @@ def student_dashboard_data(request):
     # Format completed exams
     completed_exams_data = []
     for attempt in completed_attempts:
-        hide_results = attempt.exam.show_result_after_exam_end and now < attempt.exam.end_date
+        hide_results = is_result_hidden_for_user(user, attempt.exam)
         completed_exams_data.append({
             'id': attempt.exam.id,  # Use exam ID for frontend compatibility
             'attempt_id': attempt.id,
@@ -1987,7 +1946,7 @@ def student_dashboard_data(request):
     # Format disqualified exams
     disqualified_exams_data = []
     for attempt in disqualified_attempts:
-        hide_results = attempt.exam.show_result_after_exam_end and now < attempt.exam.end_date
+        hide_results = is_result_hidden_for_user(user, attempt.exam)
         disqualified_exams_data.append({
             'id': attempt.exam.id,  # Use exam ID for frontend compatibility
             'attempt_id': attempt.id,
@@ -2008,23 +1967,12 @@ def student_dashboard_data(request):
             'results_available_at': attempt.exam.end_date if hide_results else None
         })
     
-    # Recalculate average score for stats to exclude hidden results
-    visible_completed = ExamAttempt.objects.filter(
-        student=user,
-        status__in=['submitted', 'auto_submitted']
-    ).exclude(
-        exam__show_result_after_exam_end=True,
-        exam__end_date__gt=now
-    )
-    
-    average_score = visible_completed.aggregate(avg=Avg('percentage'))['avg'] or 0
-    
     return Response({
         'stats': {
             'total_exams_attempted': total_attempts,
-            'average_score': round(average_score, 2),
+            'average_score': round(average_score, 2) if average_score is not None else None,
             'total_violations': total_violations,
-            'current_rank': 1  # TODO: Implement ranking system
+            'current_rank': None
         },
         'student_info': {
             'name': user.get_full_name(),
@@ -2963,91 +2911,93 @@ def exam_results_dashboard(request, exam_id):
     except Exam.DoesNotExist:
         return Response({'error': 'Exam not found'}, status=status.HTTP_404_NOT_FOUND)
     
+    from .result_helpers import can_access_exam_results, fetch_users_by_ids, resolve_matching_student_ids, scope_result_attempts
     user = request.user
-    
-    # Check basic permissions first
-    if not user.can_manage_exams():
+
+    if not can_access_exam_results(user, exam):
         return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-    
-    # Only platform users can access exams from any institute
-    if not is_platform_user(user):
-        if exam.institute_id != user.institute_id:
-            return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
-    
+
     # Get query parameters
     search = request.GET.get('search', '')
     sort_by = request.GET.get('sort_by', 'submitted_at')
     sort_order = request.GET.get('sort_order', 'desc')
     status_filter = request.GET.get('status', 'all')
-    
+
     # Get attempts
-    attempts = scope_teacher_attempts(ExamAttempt.objects.filter(exam=exam), request.user)
+    attempts = scope_result_attempts(ExamAttempt.objects.filter(exam=exam), user)
+    attempts = attempts.annotate(has_pending_grade=Exists(QuestionEvaluation.objects.filter(
+        attempt_id=OuterRef('pk'), question__exam_id=exam.pk, evaluation_status='pending',
+    )))
     
     # Apply status filter
     if status_filter != 'all':
         attempts = attempts.filter(status=status_filter)
-    
-    # Apply search
+
+    # Apply search via shared default DB (no cross-DB join)
     if search:
-        attempts = attempts.filter(
-            Q(student__first_name__icontains=search) |
-            Q(student__last_name__icontains=search) |
-            Q(student__email__icontains=search)
-        )
-    
-    # Apply sorting
-    if sort_by == 'score':
-        attempts = attempts.order_by(f'{"-" if sort_order == "desc" else ""}score')
-    elif sort_by == 'percentage':
-        attempts = attempts.order_by(f'{"-" if sort_order == "desc" else ""}percentage')
-    elif sort_by == 'time_spent':
-        attempts = attempts.order_by(f'{"-" if sort_order == "desc" else ""}time_spent')
-    elif sort_by == 'submitted_at':
-        attempts = attempts.order_by(f'{"-" if sort_order == "desc" else ""}submitted_at')
+        matching_ids = resolve_matching_student_ids(search)
+        attempts = attempts.filter(student_id__in=matching_ids)
+
+    # Apply sorting with stable tie-breaker
+    prefix = '-' if sort_order == 'desc' else ''
+    if sort_by in ('score', 'percentage', 'time_spent', 'submitted_at'):
+        attempts = attempts.order_by(f'{prefix}{sort_by}', 'id')
     else:
-        attempts = attempts.order_by('-submitted_at')
-    
-    # Pagination
+        attempts = attempts.order_by('-submitted_at', 'id')
+
+    # Pagination with validated bounded page_size
     from rest_framework.pagination import PageNumberPagination
+    try:
+        raw_page_size = int(request.GET.get('page_size', 20))
+    except (TypeError, ValueError):
+        return Response({'error': 'Invalid page_size parameter'}, status=status.HTTP_400_BAD_REQUEST)
+    page_size = max(1, min(raw_page_size, 100))
+
     paginator = PageNumberPagination()
-    paginator.page_size = int(request.GET.get('page_size', 20))
-    
+    paginator.page_size = page_size
+
     page = paginator.paginate_queryset(attempts, request)
-    
+
     # Format results
     results = []
-    # If the queryset is sliced, 'enumerate' start index should be correct
     start_index = (paginator.page.number - 1) * paginator.page_size if paginator.page else 0
 
-    target_list = page if page is not None else attempts
-    
+    target_list = list(page if page is not None else attempts)
+    users_by_id = fetch_users_by_ids([a.student_id for a in target_list])
+
     for i, attempt in enumerate(target_list, start_index + 1):
+        student = users_by_id.get(attempt.student_id)
         results.append({
             's_no': i,
             'task_no': attempt.attempt_number,
-            'student_id': attempt.student.id,
-            'student_name': attempt.student.get_full_name(),
-            'student_email': attempt.student.email,
-            'phone': attempt.student.phone or '',
-            'score': float(attempt.score) if attempt.score else 0,
-            'percentage': float(attempt.percentage) if attempt.percentage else 0,
+            'student_id': attempt.student_id,
+            'student_name': student.get_full_name() if student else '',
+            'student_email': student.email if student else '',
+            'phone': (student.phone or '') if student else '',
+            'score': float(attempt.score) if attempt.score is not None else None,
+            'percentage': float(attempt.percentage) if attempt.percentage is not None else None,
+            'is_pending': attempt.score is None or attempt.has_pending_grade,
             'time_spent': attempt.time_spent,
             'submitted_at': attempt.submitted_at,
             'status': attempt.status,
             'violations_count': attempt.violations_count,
-            'rank': i  # Simple ranking based on sort order
+            'rank': attempt.rank,
         })
-    
-    # Calculate subject-wise totals (if applicable)
+
+    # Calculate subject-wise totals (accumulate repeated subjects)
     subject_totals = {}
     if hasattr(exam, 'pattern') and exam.pattern:
         for section in exam.pattern.sections.all():
             questions_count = section.end_question - section.start_question + 1
             total_marks = section.marks_per_question * questions_count
-            subject_totals[section.subject] = {
-                'total_marks': total_marks,
-                'questions': questions_count
-            }
+            if section.subject in subject_totals:
+                subject_totals[section.subject]['total_marks'] += total_marks
+                subject_totals[section.subject]['questions'] += questions_count
+            else:
+                subject_totals[section.subject] = {
+                    'total_marks': total_marks,
+                    'questions': questions_count
+                }
     
     response_data = {
         'exam': {
@@ -3082,18 +3032,19 @@ def exam_student_result_detail(request, exam_id, student_id):
     except Exam.DoesNotExist:
         return Response({'error': 'Exam not found'}, status=status.HTTP_404_NOT_FOUND)
     
+    from .result_helpers import can_access_attempt_result, can_access_exam_results
     user = request.user
-    if not user.can_manage_exams() or exam.institute != user.institute:
+    if not can_access_exam_results(user, exam):
         return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
     
     try:
-        # Get the student
-        student = User.objects.get(id=student_id)
+        # Get the student from shared default DB
+        student = User.objects.using('default').get(id=student_id)
         
         # Get the attempt for this student and exam
         attempt = ExamAttempt.objects.filter(exam=exam, student=student).order_by('-created_at').first()
         
-        if not attempt or not teacher_can_review(user, attempt):
+        if not attempt or not can_access_attempt_result(user, attempt) or not teacher_can_review(user, attempt):
             return Response({'error': 'No attempt found for this student'}, status=status.HTTP_404_NOT_FOUND)
         
         # Get eligible question evaluations
@@ -3728,13 +3679,16 @@ def exam_export_data(request, exam_id):
 
 def export_results_csv(exam, user):
     """Export student results as CSV"""
+    from .result_helpers import compute_attempt_evaluation_stats, fetch_users_by_ids, sanitize_csv_cell, scope_result_attempts
+
     # Get all attempts for this exam
     attempts = ExamAttempt.objects.filter(
         exam=exam, 
         status__in=['submitted', 'auto_submitted']
-    ).select_related('student', 'result').order_by('-submitted_at')
+    ).order_by('-submitted_at', 'pk')
     
-    attempts = scope_teacher_attempts(attempts, user)
+    attempts = list(scope_result_attempts(attempts, user))
+    students = fetch_users_by_ids(attempt.student_id for attempt in attempts)
     response = HttpResponse(content_type='text/csv')
     response['Content-Disposition'] = f'attachment; filename="exam_{exam.id}_results_{datetime.now().strftime("%Y%m%d_%H%M%S")}.csv"'
     
@@ -3749,20 +3703,9 @@ def export_results_csv(exam, user):
     
     # Write data
     for attempt in attempts:
-        result = attempt.result
-        correct_count = 0
-        wrong_count = 0
-        unattempted_count = 0
-        
-        if result and result.answers:
-            for q_id, answer_data in result.answers.items():
-                if answer_data.get('is_correct'):
-                    correct_count += 1
-                elif answer_data.get('is_answered', False):
-                    wrong_count += 1
-                else:
-                    unattempted_count += 1
-        
+        student = students.get(attempt.student_id)
+        stats = compute_attempt_evaluation_stats(attempt, total_questions=exam.total_questions)
+
         # Calculate grade
         percentage = (float(attempt.score) / exam.total_marks * 100) if attempt.score and exam.total_marks > 0 else 0
         if percentage >= 90:
@@ -3779,18 +3722,18 @@ def export_results_csv(exam, user):
             grade = 'F'
         
         writer.writerow([
-            attempt.student.id,
-            f"{attempt.student.first_name} {attempt.student.last_name}".strip(),
-            attempt.student.email,
+            attempt.student_id,
+            sanitize_csv_cell(student.get_full_name() if student else ''),
+            sanitize_csv_cell(student.email if student else ''),
             attempt.score or 0,
             f"{percentage:.2f}%",
             grade,
             attempt.time_spent or 0,
             attempt.submitted_at.strftime('%Y-%m-%d %H:%M:%S') if attempt.submitted_at else '',
             attempt.status,
-            correct_count,
-            wrong_count,
-            unattempted_count
+            stats['correct_answers'],
+            stats['wrong_answers'],
+            stats['unattempted_questions']
         ])
     
     return response
@@ -3993,13 +3936,17 @@ def get_latest_exam_attempt(request, exam_id):
                 status=status.HTTP_404_NOT_FOUND
             )
         
+        from .result_helpers import is_result_hidden_for_user
+        hidden = is_result_hidden_for_user(user, exam)
         return Response({
             'attempt_id': str(latest_attempt.id),
             'exam_id': exam_id,
             'submitted_at': latest_attempt.submitted_at,
-            'score': latest_attempt.score,
-            'percentage': latest_attempt.percentage,
-            'status': latest_attempt.status
+            'score': None if hidden else latest_attempt.score,
+            'percentage': None if hidden else latest_attempt.percentage,
+            'status': latest_attempt.status,
+            'results_hidden': hidden,
+            'available_at': exam.end_date if hidden else None,
         })
         
     except Exam.DoesNotExist:
@@ -4018,18 +3965,21 @@ def get_latest_exam_attempt(request, exam_id):
 @permission_classes([permissions.IsAuthenticated])
 def export_exam_results_csv(request, exam_id):
     """Export exam results to CSV"""
+    from .result_helpers import can_access_exam_results, fetch_users_by_ids, sanitize_csv_cell, scope_result_attempts
+
     try:
         exam = Exam.objects.get(id=exam_id)
         user = request.user
         
         # Check permissions
-        if user.role in ['student', 'STUDENT']:
+        if not can_access_exam_results(user, exam):
             return Response({'error': 'Permission denied'}, status=status.HTTP_403_FORBIDDEN)
         
         # Get all attempts for this exam
-        attempts = scope_teacher_attempts(
-            ExamAttempt.objects.filter(exam=exam, status='submitted'), user,
-        ).select_related('student')
+        attempts = list(scope_result_attempts(
+            ExamAttempt.objects.filter(exam=exam, status__in=('submitted', 'auto_submitted')), user,
+        ).order_by('-submitted_at', 'pk'))
+        students = fetch_users_by_ids(attempt.student_id for attempt in attempts)
         
         # Create CSV response
         response = HttpResponse(content_type='text/csv')
@@ -4046,11 +3996,12 @@ def export_exam_results_csv(request, exam_id):
         
         # Write data
         for attempt in attempts:
+            student = students.get(attempt.student_id)
             time_spent_minutes = attempt.time_spent / 60 if attempt.time_spent else 0
             writer.writerow([
-                attempt.student.id,
-                f"{attempt.student.first_name} {attempt.student.last_name}".strip(),
-                attempt.student.email,
+                attempt.student_id,
+                sanitize_csv_cell(student.get_full_name() if student else ''),
+                sanitize_csv_cell(student.email if student else ''),
                 attempt.attempt_number,
                 attempt.started_at.strftime('%Y-%m-%d %H:%M:%S') if attempt.started_at else '',
                 attempt.submitted_at.strftime('%Y-%m-%d %H:%M:%S') if attempt.submitted_at else '',
@@ -4072,18 +4023,21 @@ def export_exam_results_csv(request, exam_id):
 @permission_classes([permissions.IsAuthenticated])
 def export_exam_results_excel(request, exam_id):
     """Export exam results to Excel"""
+    from .result_helpers import can_access_exam_results, fetch_users_by_ids, sanitize_csv_cell, scope_result_attempts
+
     try:
         exam = Exam.objects.get(id=exam_id)
         user = request.user
         
         # Check permissions
-        if user.role in ['student', 'STUDENT']:
+        if not can_access_exam_results(user, exam):
             return Response({'error': 'Permission denied'}, status=status.HTTP_403_FORBIDDEN)
         
         # Get all attempts for this exam
-        attempts = scope_teacher_attempts(
-            ExamAttempt.objects.filter(exam=exam, status='submitted'), user,
-        ).select_related('student')
+        attempts = list(scope_result_attempts(
+            ExamAttempt.objects.filter(exam=exam, status__in=('submitted', 'auto_submitted')), user,
+        ).order_by('-submitted_at', 'pk'))
+        students = fetch_users_by_ids(attempt.student_id for attempt in attempts)
         
         # Create Excel response
         response = HttpResponse(content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
@@ -4116,11 +4070,12 @@ def export_exam_results_excel(request, exam_id):
         
         # Write data
         for row, attempt in enumerate(attempts, 1):
+            student = students.get(attempt.student_id)
             time_spent_minutes = attempt.time_spent / 60 if attempt.time_spent else 0
             data = [
-                attempt.student.id,
-                f"{attempt.student.first_name} {attempt.student.last_name}".strip(),
-                attempt.student.email,
+                attempt.student_id,
+                sanitize_csv_cell(student.get_full_name() if student else ''),
+                sanitize_csv_cell(student.email if student else ''),
                 attempt.attempt_number,
                 attempt.started_at.strftime('%Y-%m-%d %H:%M:%S') if attempt.started_at else '',
                 attempt.submitted_at.strftime('%Y-%m-%d %H:%M:%S') if attempt.submitted_at else '',
@@ -4152,18 +4107,21 @@ def export_exam_results_excel(request, exam_id):
 @permission_classes([permissions.IsAuthenticated])
 def export_exam_results_pdf(request, exam_id):
     """Export exam results to PDF"""
+    from .result_helpers import can_access_exam_results, fetch_users_by_ids, scope_result_attempts
+
     try:
         exam = Exam.objects.get(id=exam_id)
         user = request.user
         
         # Check permissions
-        if user.role in ['student', 'STUDENT']:
+        if not can_access_exam_results(user, exam):
             return Response({'error': 'Permission denied'}, status=status.HTTP_403_FORBIDDEN)
         
         # Get all attempts for this exam
-        attempts = scope_teacher_attempts(
-            ExamAttempt.objects.filter(exam=exam, status='submitted'), user,
-        ).select_related('student')
+        attempts = scope_result_attempts(
+            ExamAttempt.objects.filter(exam=exam, status__in=('submitted', 'auto_submitted')), user,
+        ).order_by('-submitted_at', 'pk')
+        students = fetch_users_by_ids(attempt.student_id for attempt in attempts)
         
         # Create PDF response
         response = HttpResponse(content_type='application/pdf')
@@ -4223,10 +4181,11 @@ def export_exam_results_pdf(request, exam_id):
         # Table data
         data = [headers]
         for attempt in attempts:
+            student = students.get(attempt.student_id)
             time_spent_minutes = attempt.time_spent / 60 if attempt.time_spent else 0
             data.append([
-                f"{attempt.student.first_name} {attempt.student.last_name}".strip(),
-                attempt.student.email,
+                (student.get_full_name() if student else ''),
+                (student.email if student else ''),
                 str(attempt.attempt_number),
                 str(attempt.score or 0),
                 f"{attempt.percentage or 0:.2f}%",
@@ -4292,11 +4251,26 @@ def export_exam_results_pdf(request, exam_id):
         return Response({'error': f'Export failed: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+from rest_framework.decorators import renderer_classes
+from rest_framework.renderers import BaseRenderer, JSONRenderer
+
+
+class CSVPassThroughRenderer(BaseRenderer):
+    media_type = 'text/csv'
+    format = 'csv'
+
+    def render(self, data, accepted_media_type=None, renderer_context=None):
+        return JSONRenderer().render(data, renderer_context=renderer_context)
+
+
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
+@renderer_classes([CSVPassThroughRenderer, JSONRenderer])
 def export_all_attempts(request):
     """Export filtered exam attempts across all exams (CSV only for now)."""
-    if getattr(request.user, 'role', None) == 'student':
+    from .result_helpers import fetch_users_by_ids, is_student_user, sanitize_csv_cell
+
+    if is_student_user(request.user) or (hasattr(request.user, 'can_manage_exams') and not request.user.can_manage_exams()):
         return Response({'error': 'Access denied'}, status=status.HTTP_403_FORBIDDEN)
 
     export_format = request.query_params.get('format', 'csv').lower()
@@ -4316,7 +4290,14 @@ def export_all_attempts(request):
         'Violations', 'Attempt Number'
     ])
 
-    for attempt in queryset:
+    attempts = list(queryset)
+    users_by_id = fetch_users_by_ids([a.student_id for a in attempts])
+
+    for attempt in attempts:
+        student = users_by_id.get(attempt.student_id)
+        student_name = f"{student.first_name} {student.last_name}".strip() if student else ''
+        student_email = student.email if student else ''
+
         if attempt.percentage is not None:
             percentage = float(attempt.percentage)
         elif attempt.score is not None and attempt.exam.total_marks:
@@ -4325,13 +4306,13 @@ def export_all_attempts(request):
             percentage = 0.0
 
         writer.writerow([
-            attempt.exam.id,
-            attempt.exam.title,
-            attempt.student.id,
-            f"{attempt.student.first_name} {attempt.student.last_name}".strip(),
-            attempt.student.email,
-            attempt.status,
-            attempt.score or 0,
+            attempt.exam_id,
+            sanitize_csv_cell(attempt.exam.title),
+            attempt.student_id,
+            sanitize_csv_cell(student_name),
+            sanitize_csv_cell(student_email),
+            sanitize_csv_cell(attempt.status),
+            attempt.score if attempt.score is not None else '',
             f"{percentage:.2f}",
             attempt.time_spent or 0,
             attempt.started_at.isoformat() if attempt.started_at else '',

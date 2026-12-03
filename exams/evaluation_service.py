@@ -617,6 +617,16 @@ class EvaluationService:
         )
         return batch
     
+    def percentage_for_score(self, score):
+        maximum = self.exam.total_marks
+        if not maximum and self.exam.pattern_id:
+            maximum = self.exam.pattern.total_marks
+        if score > maximum:
+            raise ScoringIntegrityError("Score exceeds the configured exam marks")
+        if not maximum:
+            return 0.0
+        return float(Decimal(str(score)) / Decimal(str(maximum)) * 100)
+
     def _calculate_final_score(self) -> float:
         """Validate eligible evaluation records and calculate final score for the attempt."""
         questions = self._get_exam_questions()
@@ -760,7 +770,7 @@ class EvaluationService:
         STUDENT ACTUAL ANSWER:
         {processed_answer}
         
-        MAXIMUM MARKS POSSIBLE: {question.marks}
+        MAXIMUM MARKS POSSIBLE: {question_evaluation.max_marks}
         
         EVALUATION REQUIREMENTS:
         1. Compare the student's answer against the reference solution/criteria.
@@ -770,7 +780,7 @@ class EvaluationService:
         
         OUTPUT FORMAT (Return strictly JSON):
         {{
-            "marks_obtained": <float between 0 and {question.marks}>,
+            "marks_obtained": <float between 0 and {question_evaluation.max_marks}>,
             "is_correct": <boolean, true if marks >= 50% of max>,
             "feedback": "<short string>",
             "confidence": <float between 0 and 1>
@@ -796,7 +806,7 @@ class EvaluationService:
             confidence = float(result.get('confidence', 0.9))
             
             # Clamp marks
-            marks = max(0, min(marks, float(question.marks)))
+            marks = max(0, min(marks, float(question_evaluation.max_marks)))
             
             # Update question evaluation record
             question_evaluation.marks_obtained = Decimal(str(marks))
